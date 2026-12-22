@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#0f9d8a">
+<title>更新同步控制台 · 内部</title>
+<style>
+:root{--brand:#0f9d8a;--dark:#087a6b;--bg:#f4f7f9;--s:#fff;--t:#1f2937;--sub:#6b7280;--line:#edf0f3;--ok:#0f9d8a;--warn:#c2780a;--err:#d64545}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--t);font:14px/1.6 -apple-system,BlinkMacSystemFont,"Roboto","PingFang SC","Microsoft YaHei",sans-serif}
+.wrap{max-width:680px;margin:0 auto;padding:26px 16px 64px}
+.head{display:flex;align-items:center;gap:12px;margin-bottom:20px}
+.logo{width:52px;height:52px;border-radius:15px;background:linear-gradient(135deg,#16b8a1,#087a6b);color:#fff;display:flex;align-items:center;justify-content:center;font-size:24px;font-weight:700;flex:none;box-shadow:0 4px 12px rgba(15,157,138,.25)}
+h1{font-size:19px;margin:0}p.sub{margin:2px 0 0;color:var(--sub);font-size:12.5px}
+.card{background:var(--s);border-radius:18px;padding:18px;margin-bottom:14px;box-shadow:0 2px 10px rgba(31,41,55,.05)}
+.card h2{font-size:14px;margin:0 0 12px;display:flex;align-items:center;gap:8px}
+.card h2::before{content:"";width:4px;height:14px;border-radius:2px;background:var(--brand)}
+.ver{display:flex;align-items:baseline;gap:10px;margin:6px 0 14px;flex-wrap:wrap}
+.ver b{font-size:30px;color:var(--brand);line-height:1}.ver span{color:var(--sub);font-size:12px}
+.kv{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:14px}
+.kv div{background:#f8fafc;border:1px solid var(--line);border-radius:11px;padding:9px 11px}
+.kv .k{font-size:10.5px;color:var(--sub)}.kv .v{font-size:12.5px;font-weight:700;margin-top:3px;word-break:break-all}
+.btn{display:block;width:100%;border:none;border-radius:12px;padding:13px;font-size:14px;font-weight:700;text-align:center;text-decoration:none;cursor:pointer;background:var(--brand);color:#fff;box-shadow:0 4px 12px rgba(15,157,138,.24)}
+.btn.ghost{background:#f1f5f9;color:#475569;box-shadow:none;margin-top:9px;font-size:13px}
+.btn[disabled],.btn.off{opacity:.45;pointer-events:none}
+.row{display:flex;gap:9px;margin-top:9px}.row .btn{margin-top:0}
+.note{background:#f1f7f6;border:1px solid #dcefea;color:#4b6b67;border-radius:12px;padding:11px 13px;font-size:12px;line-height:1.7;margin-top:12px}
+.note.warn{background:#fff8ec;border-color:#fbe6bd;color:#8a6516}
+.note.err{background:#fdf0f0;border-color:#f6d5d5;color:#954545}
+code{background:#eef2f6;border-radius:4px;padding:1px 5px;font-size:11.5px;word-break:break-all}
+.pill{display:inline-block;font-size:10px;border-radius:6px;padding:2px 7px;background:#e3f6f2;color:var(--dark)}
+.pill.w{background:#fff3dc;color:#8a6516}.pill.e{background:#fdeaea;color:#a33}
+.src{list-style:none;margin:0;padding:0;font-size:12px}
+.src li{display:flex;justify-content:space-between;gap:10px;padding:7px 0;border-bottom:1px dashed var(--line)}
+.src li:last-child{border-bottom:none}
+.src .n{word-break:break-all}.src .r{white-space:nowrap;color:var(--sub)}
+.src .r.ok{color:var(--ok);font-weight:700}.src .r.bad{color:var(--err)}
+.log{background:#0e1720;color:#c7d5e0;border-radius:12px;padding:12px;font:11.5px/1.7 ui-monospace,SFMono-Regular,Consolas,monospace;max-height:210px;overflow:auto;white-space:pre-wrap;word-break:break-all;margin:0}
+.sw{display:flex;align-items:center;justify-content:space-between;padding:8px 0;font-size:12.5px;border-bottom:1px dashed var(--line)}
+.sw:last-child{border-bottom:none}
+.sw b{font-size:11px;padding:3px 9px;border-radius:8px;cursor:pointer;background:#e3f6f2;color:var(--dark)}
+.sw b.off{background:#e9edf2;color:#7c8794}
+table{width:100%;border-collapse:collapse;font-size:12px}
+td{padding:6px 4px;border-bottom:1px dashed var(--line);vertical-align:top}td:first-child{width:118px;color:var(--sub)}
+.foot{text-align:center;color:#9aa3ad;font-size:11.5px;margin-top:22px;line-height:1.8}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="head">
+    <div class="logo">悦</div>
+    <div><h1>更新同步控制台</h1><p class="sub">内部工具 · 不对公众开放 · 需访问密钥</p></div>
+  </div>
+
+  <div class="card">
+    <h2>更新状态</h2>
+    <div class="ver"><b id="vGithub">检测中…</b><span id="vTime">正在连接 GitHub…</span></div>
+    <div class="kv">
+      <div><div class="k">本站已保存版本</div><div class="v" id="vLocal">—</div></div>
+      <div><div class="k">运行模式</div><div class="v" id="vMode">—</div></div>
+      <div><div class="k">安装包大小</div><div class="v" id="vSize">—</div></div>
+      <div><div class="k">SHA-256</div><div class="v" id="vSha" title="">—</div></div>
+    </div>
+    <div id="stateNote" class="note">正在检测…</div>
+    <div class="row">
+      <button class="btn" id="btnSync">立即检测并拉取保存</button>
+    </div>
+    <div class="row">
+      <a class="btn ghost" id="btnDl" href="#">下载安装包</a>
+      <a class="btn ghost" id="btnManifest" href="#">查看 update.json</a>
+    </div>
+    <div class="row">
+      <button class="btn ghost" id="btnProbe">检测全部可用源</button>
+      <button class="btn ghost" id="btnRefresh">重新检测</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>自动运行</h2>
+    <div class="sw"><span>定时检测（每 60 秒刷新页面状态）</span><b id="swAuto">开启</b></div>
+    <div class="sw"><span>发现新版本时自动拉取保存到本站</span><b id="swPull">开启</b></div>
+    <div class="note" id="cronNote">服务端另有定时同步（每 30 分钟），即使本页未打开也会自动检测并拉取。</div>
+  </div>
+
+  <div class="card">
+    <h2>源探测 <span class="pill" id="probeBadge">未检测</span></h2>
+    <ul class="src" id="srcList"><li><span class="n">点「检测全部可用源」开始</span></li></ul>
+    <div class="note">检测顺序：GitHub 官方 → 本站 → 全部国内镜像前缀，逐个探测不提前退出，选出响应最快的可用源。检测逻辑与 APP 内一致。</div>
+  </div>
+
+  <div class="card">
+    <h2>给 APP 用的接入信息</h2>
+    <table>
+      <tr><td>清单地址</td><td><code id="apiUrl">—</code></td></tr>
+      <tr><td>状态接口</td><td><code>/api/status</code></td></tr>
+      <tr><td>同步接口</td><td><code>/api/sync</code></td></tr>
+      <tr><td>源探测接口</td><td><code>/api/probe</code></td></tr>
+      <tr><td>安装包路径</td><td><code>/download/&lt;tag&gt;/&lt;apk&gt;</code></td></tr>
+      <tr><td>清单字段</td><td>version、versionCode、apk、sha256、changelog、mirrors、cfBase</td></tr>
+      <tr><td>检测响应头</td><td>ETag / Cache-Control，供 APP 判断清单是否变化</td></tr>
+    </table>
+    <div class="note warn"><b>APP 本次未改动</b>：等申请好网址后，再把 APP 内的更新清单地址改为上面的 <code>/update.json</code>。APP 现有的「打开即检测 + 后台每小时检测 + 全量镜像探测」逻辑无需重写，只需换源；换源后检测到本站或 GitHub 有新版，就会直接从本站 <code>/download/</code> 拉取安装包。</div>
+  </div>
+
+  <div class="card">
+    <h2>运行日志</h2>
+    <pre class="log" id="log">等待检测…</pre>
+  </div>
+
+  <div class="foot">内部同步控制台 · 不对外公开 · 官网无此入口<br>数据来自 GitHub 公开 Releases 与仓库内 update/update.json，不上传任何用户信息</div>
+</div>
+
+<script>
+(function () {
+  'use strict';
+  var OWNER = 'Linyutian742', REPO = 'yueshen-app', BRANCH = 'main';
+  var RAW = 'https://raw.githubusercontent.com/' + OWNER + '/' + REPO + '/' + BRANCH + '/update/update.json';
+  var GH_API = 'https://api.github.com/repos/' + OWNER + '/' + REPO + '/releases/latest';
+  var GH_REL = 'https://github.com/' + OWNER + '/' + REPO + '/releases';
+  var MIRRORS = ['https://gh-proxy.com/', 'https://ghproxy.net/', 'https://hub.gitmirror.com/',
+                 'https://ghproxy.click/', 'https://ghfast.top/', 'https://mirror.ghproxy.com/'];
+  var isFile = location.protocol === 'file:';
+  var KEY = (new URLSearchParams(location.search)).get('k') || '';
+  var origin = isFile ? '' : location.origin;
+  var S = { auto: true, pull: true, status: null, manifest: null, probe: null, logs: [], lastPull: 0, degraded: false };
+  var $ = function (id) { return document.getElementById(id); };
+  var txt = function (id, v) { var e = $(id); if (e) e.textContent = v; };
+  var html = function (id, v) { var e = $(id); if (e) e.innerHTML = v; };
+
+  function log(m) {
+    var t = new Date().toTimeString().slice(0, 8);
+    S.logs.push('[' + t + '] ' + m);
+    if (S.logs.length > 120) S.logs.shift();
+    txt('log', S.logs.join('\n'));
+  }
+  function vt(v) { return String(v || '').replace(/^v/, '').split('.').map(function (x) { return parseInt(x, 10) || 0; }); }
+  function cmp(a, b) { var x = vt(a), y = vt(b); for (var i = 0; i < 3; i++) { if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) - (y[i] || 0); } return 0; }
+  function tagOf(v) { return 'v' + String(v || '').replace(/^v/, ''); }
+  function fmtSize(n) { n = Number(n) || 0; return n ? (n / 1048576).toFixed(2) + ' MB' : '—'; }
+  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]; }); }
+
+  function fetchT(url, ms, opt) {
+    opt = opt || {};
+    var ctl = typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(ms || 6000) : undefined;
+    var hd = { 'User-Agent': 'YueShen-Update-Mirror/1.0', 'Accept': 'application/json' };
+    if (opt.key) hd['X-YS-Console-Key'] = opt.key;
+    return fetch(url, { headers: hd, signal: ctl })
+      .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.text(); });
+  }
+  function api(path, ms) {
+    if (isFile) return Promise.reject(new Error('本地文件模式：无服务端接口'));
+    var u = new URL(path, location.href);
+    if (KEY && u.pathname.indexOf('/api/') === 0) u.searchParams.set('k', KEY);
+    return fetchT(u.href, ms || 8000, { key: KEY }).then(function (t) { return JSON.parse(t); });
+  }
+
+  /* 纯静态降级：没有 Pages Functions 时，直接读 GitHub 公开 API */
+  function fallbackCheck() {
+    S.degraded = true;
+    return fetchT(GH_API, 8000).then(function (t) {
+      var d = JSON.parse(t);
+      var assets = d.assets || [];
+      var apk = null;
+      for (var i = 0; i < assets.length; i++) if (/\.apk$/i.test(assets[i].name || '')) apk = assets[i];
+      return { ok: true, degraded: true, checkedAt: new Date().toISOString(),
+        repo: OWNER + '/' + REPO, branch: BRANCH, origin: '', r2: false,
+        release: { tag: d.tag_name || '', version: String(d.tag_name || '').replace(/^v/, ''),
+          publishedAt: (d.published_at || '').slice(0, 10), apkName: apk ? apk.name : '',
+          apkUrl: apk ? apk.browser_download_url : '', size: apk ? apk.size : 0 },
+        state: null, hasLocalObject: false, needSync: true, localVersion: '',
+        githubVersion: String(d.tag_name || '').replace(/^v/, ''), downloadUrl: '' };
+    });
+  }
+
+  function readManifest() {
+    return api('/update.json', 8000).then(function (d) { S.manifest = d; return d; })
+      .catch(function () { return fetchT(RAW, 8000).then(function (t) { S.manifest = JSON.parse(t); return S.manifest; }); })
+      .catch(function (e) { log('清单读取失败：' + e.message); return null; });
+  }
+
+  function refresh(quiet) {
+    if (!quiet) log('开始检测 GitHub 更新…');
+    return api('/api/status', 9000)
+      .catch(function (e) { log('服务端接口不可用（' + e.message + '），切换为纯前端直连 GitHub'); return fallbackCheck(); })
+      .then(function (st) { S.status = st; S.degraded = !!st.degraded; return readManifest(); })
+      .then(function () { render(); maybeAutoPull(); })
+      .catch(function (e) { log('检测失败：' + e.message); note('err', '检测失败：' + esc(e.message)); });
+  }
+
+  function note(kind, msg) {
+    var e = $('stateNote');
+    if (e) { e.className = 'note' + (kind === 'warn' ? ' warn' : kind === 'err' ? ' err' : ''); e.innerHTML = msg; }
+  }
+
+  function maybeAutoPull() {
+    if (!S.pull || S.degraded || !S.status) return;
+    if (!S.status.needSync) return;
+    var v = S.status.githubVersion || '';
+    if (Date.now() - S.lastPull < 600000) return;   // 同一版本 10 分钟内不重复触发
+    S.lastPull = Date.now();
+    log('检测到 GitHub 有新版本 v' + v + '，自动触发拉取保存');
+    doSync(true);
+  }
+
+  function doSync(auto) {
+    if (S.degraded) {
+      note('warn', '当前是<b>纯前端模式</b>：能检测版本，但无法把安装包保存到本站。需部署 Pages Functions 并绑定 R2 桶（见部署说明）。');
+      log('已跳过拉取：纯前端模式无存储能力');
+      return Promise.resolve(null);
+    }
+    log((auto ? '自动' : '手动') + '触发 /api/sync …');
+    return api('/api/sync', 180000).then(function (d) {
+      (d.log || []).forEach(function (l) { log('  ' + l); });
+      if (d.needBinding) { note('warn', '未绑定 R2 桶（<code>APK_BUCKET</code>）：只能实时检测，无法拉取保存。'); return d; }
+      if (d.changed) note('', '✅ 已把 <b>v' + esc(d.version) + '</b> 拉取保存到本站（' + fmtSize(d.size) + '），APP 现在可从 <code>/download/</code> 拉取。');
+      else if (d.ok) note('', '已是最新版本 <b>v' + esc(d.version) + '</b>，无需重复拉取。');
+      else note('err', '拉取未完成：' + esc((d.log || []).slice(-1)[0] || '未知原因'));
+      return refresh(true);
+    }).catch(function (e) {
+      log('同步接口失败：' + e.message);
+      note('warn', '同步接口不可用，已回退为纯前端模式：' + esc(e.message));
+      S.degraded = true;
+      return null;
+    });
+  }
+
+  function probeLocal() {
+    var targets = [{ name: 'GitHub raw 清单', url: RAW }, { name: 'GitHub Releases API', url: GH_API }];
+    if (origin) targets.push({ name: '本站更新清单', url: origin + '/update.json' });
+    MIRRORS.forEach(function (m, i) { targets.push({ name: '国内镜像 ' + (i + 1) + ' · ' + m.replace(/^https:\/\//, '').replace(/\/$/, ''), url: m + RAW }); });
+    var t0 = Date.now();
+    return Promise.all(targets.map(function (t) {
+      var s = Date.now();
+      return fetchT(t.url, 5000).then(function (body) {
+        var ok = true;
+        if (t.name.indexOf('清单') >= 0 || t.name.indexOf('镜像') >= 0) { try { ok = !!JSON.parse(body).version; } catch (e) { ok = false; } }
+        return { source: t.name, ok: ok, latencyMs: Date.now() - s };
+      }).catch(function (e) { return { source: t.name, ok: false, latencyMs: Date.now() - s, error: e.message }; });
+    })).then(function (tried) {
+      var usable = tried.filter(function (x) { return x.ok; }).sort(function (a, b) { return a.latencyMs - b.latencyMs; });
+      if (usable[0]) usable[0].fastest = true;
+      return { ok: usable.length > 0, tried: tried, totalCount: tried.length, availableCount: usable.length,
+        fastest: usable[0] ? usable[0].source : '', totalMs: Date.now() - t0 };
+    });
+  }
+
+  function doProbe() {
+    log('开始逐个检测全部可用源…');
+    html('probeBadge', '检测中');
+    return api('/api/probe', 20000)
+      .catch(function () { log('服务端探测接口不可用，改为前端逐个探测'); return probeLocal(); })
+      .then(function (d) { S.probe = d; renderProbe(); log('探测完成：' + d.totalCount + ' 个源，可用 ' + d.availableCount + ' 个，最快 ' + (d.fastest || '无') + '，耗时 ' + d.totalMs + 'ms'); })
+      .catch(function (e) { log('探测失败：' + e.message); });
+  }
+
+  function renderProbe() {
+    var d = S.probe;
+    if (!d) return;
+    html('probeBadge', d.totalCount + ' 个 · 可用 ' + d.availableCount + ' · ' + d.totalMs + 'ms');
+    var h = '';
+    (d.tried || []).forEach(function (x) {
+      h += '<li><span class="n">' + esc(x.source) + (x.fastest ? ' <span class="pill">最快</span>' : '') +
+           '</span><span class="r ' + (x.ok ? 'ok' : 'bad') + '">' + (x.ok ? '✓ ' + x.latencyMs + 'ms' : '✗ ' + esc(x.error || ('HTTP ' + (x.status || '?')))) + '</span></li>';
+    });
+    html('srcList', h || '<li><span class="n">无结果</span></li>');
+  }
+
+  function render() {
+    var st = S.status, m = S.manifest;
+    if (!st) return;
+    var gv = st.githubVersion || (m && m.version) || (st.release && st.release.version) || '';
+    var lv = st.localVersion || (st.state && st.state.version) || '';
+    txt('vGithub', gv ? 'v' + gv : '无 Release');
+    txt('vTime', st.release && st.release.publishedAt ? st.release.publishedAt + ' 发布' : (st.checkedAt ? '检测于 ' + st.checkedAt.slice(0, 19).replace('T', ' ') : ''));
+    txt('vLocal', lv ? 'v' + lv : (st.r2 ? '尚未保存' : '未启用存储'));
+    txt('vMode', st.degraded ? '纯前端直连' : (st.r2 ? 'Pages + R2' : 'Pages 实时转发'));
+    var size = (st.localSize || (st.release && st.release.size) || (st.state && st.state.size) || 0);
+    txt('vSize', fmtSize(size));
+    var sha = (st.state && st.state.sha256) || (m && m.sha256) || '';
+    txt('vSha', sha ? sha.slice(0, 16) + '…' : '未填写');
+    var e = $('vSha'); if (e) e.title = sha || '';
+
+    var ghFallback = (st.release && st.release.apkUrl) ||
+      (gv ? 'https://github.com/' + OWNER + '/' + REPO + '/releases/download/' + tagOf(gv) + '/' + ((st.release && st.release.apkName) || ('yueshen-kernel-' + tagOf(gv) + '.apk')) : '');
+    var dl = (m && m.apk) || st.downloadUrl || ghFallback;
+    // 纯前端模式下本站没有 Functions：清单若已被改写成 /download/，必须回落 GitHub 直链，避免死链
+    if (S.degraded && dl && origin && dl.indexOf(origin + '/download/') === 0) dl = ghFallback;
+    var a = $('btnDl'); if (a) { a.href = dl || '#'; a.className = 'btn ghost' + (dl ? '' : ' off'); a.textContent = dl ? '下载安装包 v' + (gv || '') : '暂无安装包'; }
+    var b = $('btnManifest'); if (b) b.href = origin ? origin + '/update.json' : RAW;
+    txt('apiUrl', origin ? origin + '/update.json' : '（申请网址后为 https://<你的域名>/update.json）');
+    txt('cronNote', st.degraded ? '当前未部署服务端定时任务；部署 Cron Worker 后每 30 分钟会自动检测并拉取，本页无需打开。' : '服务端另有定时同步（每 30 分钟），即使本页未打开也会自动检测并拉取。');
+
+    if (st.degraded) {
+      note('warn', 'GitHub 检测到 <b>' + (gv ? 'v' + esc(gv) : '最新版本') + '</b>。当前是<b>纯前端模式</b>，只能检测、不能把安装包保存到本站；部署 Pages Functions + R2 后即会自动拉取保存。');
+    } else if (st.needSync) {
+      note('warn', '⚠ GitHub 有 <b>v' + esc(gv) + '</b>，本站' + (lv ? '还是 v' + esc(lv) : '尚未保存') + '，正在/等待自动拉取保存。');
+    } else if (st.hasLocalObject) {
+      note('', '✅ 本站已保存 <b>v' + esc(lv || gv) + '</b>，与 GitHub 一致。APP 可随时从本站 <code>/download/</code> 拉取。');
+    } else {
+      note('', '检测完成：GitHub 最新 <b>' + (gv ? 'v' + esc(gv) : '无 Release') + '</b>。' + (lv ? '本站已记录 v' + esc(lv) + '。' : ''));
+    }
+    html('probeBadge', S.probe ? (S.probe.totalCount + ' 个 · 可用 ' + S.probe.availableCount) : '未检测');
+  }
+
+  function bind() {
+    var a = $('swAuto'), p = $('swPull');
+    if (a) a.onclick = function () { S.auto = !S.auto; a.textContent = S.auto ? '开启' : '关闭'; a.className = S.auto ? '' : 'off'; log('定时检测已' + (S.auto ? '开启' : '关闭')); };
+    if (p) p.onclick = function () { S.pull = !S.pull; p.textContent = S.pull ? '开启' : '关闭'; p.className = S.pull ? '' : 'off'; log('自动拉取已' + (S.pull ? '开启' : '关闭')); };
+    var bs = $('btnSync'), bp = $('btnProbe'), br = $('btnRefresh');
+    if (bs) bs.onclick = function () { doSync(false); };
+    if (bp) bp.onclick = function () { doProbe(); };
+    if (br) br.onclick = function () { refresh(); };
+  }
+
+  window.YS = {
+    boot: function () { bind(); log('同步控制台已启动，目标仓库 ' + OWNER + '/' + REPO); if (origin) log('本站地址 ' + origin); log(KEY ? '访问密钥已载入' : '未检测到访问密钥，运维接口将返回 404'); return refresh(); },
+    refresh: refresh, sync: doSync, probe: doProbe, render: render,
+    state: S, cfg: { owner: OWNER, repo: REPO, branch: BRANCH, raw: RAW, api: GH_API, releases: GH_REL, mirrors: MIRRORS }
+  };
+  if (typeof setInterval === 'function') setInterval(function () { if (S.auto) refresh(true); }, 60000);
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', function () { window.YS.boot(); });
+  else window.YS.boot();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,26 @@
+// Cloudflare Workers official Wrangler configuration file (JSONC recommended for new projects).
+// Docs: https://developers.cloudflare.com/workers/wrangler/configuration/
+// Cron syntax: https://developers.cloudflare.com/workers/configuration/cron-triggers/
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "yueshen-update-sync",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-01",
+
+  // Check every 30 minutes; /api/sync decides whether a download is actually needed.
+  "triggers": {
+    "crons": ["*/30 * * * *"]
+  },
+
+  "vars": {
+    // Replace with the Pages site URL once the custom domain is ready.
+    // The default *.pages.dev URL works in the meantime.
+    "PAGES_BASE": "https://yueshen-kernel.pages.dev",
+    "CRONS": "*/30 * * * *"
+  }
+
+  // Secrets do not belong in this file. If the Pages project uses CONSOLE_KEY:
+  //   npx wrangler secret put SYNC_KEY
+  // and set it to the same value so /api/sync passes the access gate.
+  // This Worker needs no R2 binding; R2 is bound once on the Pages project.
+}

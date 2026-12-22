@@ -1,0 +1,3 @@
+# Cloudflare Pages official redirect format: [source] [destination] [code?]
+# Dynamic and access-controlled routes are handled by functions/[[path]].js.
+# No static redirects are defined for this site.

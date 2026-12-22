@@ -1,0 +1,26 @@
+// Cloudflare Pages official Wrangler configuration file.
+// Docs: https://developers.cloudflare.com/pages/functions/wrangler-configuration/
+// Wrangler >= 3.45.0 and the V2 build system are required.
+// This file is the source of truth for the Pages project configuration.
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "yueshen-kernel",
+  "pages_build_output_dir": "./public",
+  "compatibility_date": "2026-12-01",
+
+  // R2 binding used by functions/[[path]].js to store pulled APK files.
+  // Replace bucket_name with your own bucket, or leave it empty to let
+  // Wrangler auto-provision a bucket (see Wrangler automatic provisioning).
+  "r2_buckets": [
+    {
+      "binding": "APK_BUCKET",
+      "bucket_name": "yueshen-apk"
+    }
+  ],
+
+  // Secrets must NOT live in this file. Set the console access key with:
+  //   npx wrangler pages secret put CONSOLE_KEY --project-name yueshen-kernel
+  "vars": {
+    "PROJECT_LABEL": "yueshen-kernel"
+  }
+}
