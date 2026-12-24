@@ -8,6 +8,12 @@
   "pages_build_output_dir": "./public",
   "compatibility_date": "2026-12-01",
 
+  // Real IDs of the account's D1 database and KV namespace (both named "yueshen").
+  // Wrangler config is the source of truth; Dashboard bindings are read-only here.
+  "kv_namespaces": [{ "binding": "META_KV", "id": "c89ba7f7859440e9badf611f99fcd659" }],
+  "d1_databases": [{ "binding": "DB", "database_name": "yueshen",
+                     "database_id": "cb8448e8-70d3-4de9-b6e3-07be24deeb96" }],
+
   // No R2 bucket: D1 stores version metadata, Workers KV caches small JSON,
   // and /download/ streams the GitHub Release asset. No credit card needed.
   //
