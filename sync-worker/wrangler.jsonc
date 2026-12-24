@@ -13,9 +13,9 @@
   },
 
   "vars": {
-    // Replace with the Pages site URL once the custom domain is ready.
-    // The default *.pages.dev URL works in the meantime.
-    "PAGES_BASE": "https://yueshen-kernel.pages.dev",
+    // Official website: https://yueshen.dpdns.org
+    // Cron calls /api/sync on this domain every 30 minutes.
+    "PAGES_BASE": "https://yueshen.dpdns.org",
     "CRONS": "*/30 * * * *"
   }
 

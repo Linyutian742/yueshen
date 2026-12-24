@@ -99,7 +99,7 @@ td{padding:6px 4px;border-bottom:1px dashed var(--line);vertical-align:top}td:fi
       <tr><td>清单字段</td><td>version、versionCode、apk、sha256、changelog、mirrors、cfBase</td></tr>
       <tr><td>检测响应头</td><td>ETag / Cache-Control，供 APP 判断清单是否变化</td></tr>
     </table>
-    <div class="note warn"><b>APP 本次未改动</b>：等申请好网址后，再把 APP 内的更新清单地址改为上面的 <code>/update.json</code>。APP 现有的「打开即检测 + 后台每小时检测 + 全量镜像探测」逻辑无需重写，只需换源；换源后检测到本站或 GitHub 有新版，就会直接从本站 <code>/download/</code> 拉取安装包。</div>
+    <div class="note warn"><b>APP 本次未改动</b>：官网已定为 <code>https://yueshen.dpdns.org</code>，APP 内的更新清单地址改为 <code>https://yueshen.dpdns.org/update.json</code>。APP 现有的「打开即检测 + 后台每小时检测 + 全量镜像探测」逻辑无需重写，只需换源；换源后检测到本站或 GitHub 有新版，就会直接从本站 <code>/download/</code> 拉取安装包。</div>
   </div>
 
   <div class="card">
@@ -287,7 +287,7 @@ td{padding:6px 4px;border-bottom:1px dashed var(--line);vertical-align:top}td:fi
     if (S.degraded && dl && origin && dl.indexOf(origin + '/download/') === 0) dl = ghFallback;
     var a = $('btnDl'); if (a) { a.href = dl || '#'; a.className = 'btn ghost' + (dl ? '' : ' off'); a.textContent = dl ? '下载安装包 v' + (gv || '') : '暂无安装包'; }
     var b = $('btnManifest'); if (b) b.href = origin ? origin + '/update.json' : RAW;
-    txt('apiUrl', origin ? origin + '/update.json' : '（申请网址后为 https://<你的域名>/update.json）');
+    txt('apiUrl', origin ? origin + '/update.json' : '（官网：https://yueshen.dpdns.org/update.json）');
     txt('cronNote', st.degraded ? '当前未部署服务端定时任务；部署 Cron Worker 后每 30 分钟会自动检测并拉取，本页无需打开。' : '服务端另有定时同步（每 30 分钟），即使本页未打开也会自动检测并拉取。');
 
     if (st.degraded) {
