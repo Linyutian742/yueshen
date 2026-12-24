@@ -4,15 +4,17 @@
 //   - onRequest(context) must return a Response or Promise<Response>.
 //   - File-based routing: [[path]].js matches any depth.
 // Routes: /update.json /api/status /api/sync /download/<tag>/<apk> /api/probe
-// Storage: R2 bucket bound as APK_BUCKET in wrangler.jsonc.
-// Without an R2 binding the site degrades to realtime detection + 302 to GitHub.
+// Storage: D1 (metadata, binding DB) + Workers KV (small JSON cache, binding META_KV).
+// APK bytes are NEVER copied into D1/KV: KV caps a value at 25 MiB and D1 a row
+// at 2 MB. /download/ streams the GitHub Release asset through this site.
+// Both bindings are OPTIONAL: without them the site degrades to realtime
+// GitHub detection + 302 fallback, so deployment never fails on a missing ID.
 
 const OWNER = 'Linyutian742';
 const REPO = 'yueshen-app';
 const BRANCH = 'main';
 const RAW_JSON = `https://raw.githubusercontent.com/${OWNER}/${REPO}/${BRANCH}/update/update.json`;
 const GH_API = `https://api.github.com/repos/${OWNER}/${REPO}/releases/latest`;
-const GH_RELEASES = `https://github.com/${OWNER}/${REPO}/releases`;
 const APK_DOWNLOAD_TPL = `https://github.com/${OWNER}/${REPO}/releases/download/`;
 const MIRRORS = [
   'https://gh-proxy.com/',
@@ -23,8 +25,9 @@ const MIRRORS = [
   'https://mirror.ghproxy.com/'
 ];
 const TIMEOUT = 8000;
-const STATE_KEY = 'state.json';
-const MANIFEST_KEY = 'update.json';
+const KV_MANIFEST_KEY = 'manifest:v1';
+const KV_RESOLVE_PREFIX = 'resolve:v1:';
+const TAG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 
 /* Operations console: no link from the public site, 404 by default.
    Only reachable when CONSOLE_KEY is configured and the request carries a
@@ -74,65 +77,124 @@ function cmp(a, b) {
   return 0;
 }
 const tagOf = v => 'v' + String(v || '').replace(/^v/, '');
+const safeName = s => typeof s === 'string' && s.length <= 180 && !/[\\/\x00-\x1f]/.test(s) && s !== '.' && s !== '..';
 
-async function sha256Hex(buf) {
-  const d = await crypto.subtle.digest('SHA-256', buf);
-  return [...new Uint8Array(d)].map(b => b.toString(16).padStart(2, '0')).join('');
+/* ---------------- D1 metadata + KV small-JSON cache ---------------- */
+
+const SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS releases (
+     tag TEXT PRIMARY KEY,
+     version TEXT NOT NULL,
+     version_code INTEGER NOT NULL DEFAULT 0,
+     manifest_json TEXT NOT NULL DEFAULT '',
+     status TEXT NOT NULL DEFAULT 'ready',
+     published_at INTEGER NOT NULL DEFAULT 0,
+     created_at INTEGER NOT NULL,
+     updated_at INTEGER NOT NULL
+   )`,
+  `CREATE TABLE IF NOT EXISTS assets (
+     tag TEXT NOT NULL,
+     name TEXT NOT NULL,
+     size INTEGER NOT NULL DEFAULT 0,
+     sha256 TEXT NOT NULL DEFAULT '',
+     upstream_url TEXT NOT NULL,
+     PRIMARY KEY (tag, name)
+   )`,
+  `CREATE TABLE IF NOT EXISTS sync_locks (
+     name TEXT PRIMARY KEY,
+     owner TEXT NOT NULL DEFAULT '',
+     expires_at INTEGER NOT NULL DEFAULT 0,
+     updated_at INTEGER NOT NULL DEFAULT 0
+   )`,
+  `CREATE INDEX IF NOT EXISTS idx_releases_status ON releases(status, published_at DESC)`
+];
+
+let schemaPromise = null;
+/** Returns the D1 binding once per isolate, or null when unbound/broken. */
+async function db(env) {
+  if (!env.DB || !env.DB.prepare) return null;
+  if (!schemaPromise) {
+    schemaPromise = (async () => {
+      try {
+        await env.DB.batch(SCHEMA.map(sql => env.DB.prepare(sql)));
+        return true;
+      } catch (e) {
+        return false;
+      }
+    })();
+  }
+  if (!(await schemaPromise)) { schemaPromise = null; return null; }
+  return env.DB;
 }
 
-async function r2Get(env, key) {
-  if (!env.APK_BUCKET) return null;
-  try { return await env.APK_BUCKET.get(key); } catch (e) { return null; }
+async function first(D, sql, ...args) {
+  try { return await D.prepare(sql).bind(...args).first(); } catch (e) { return null; }
 }
-async function r2Json(env, key) {
-  const o = await r2Get(env, key);
-  if (!o) return null;
-  try { return await o.json(); } catch (e) { return null; }
+async function run(D, sql, ...args) {
+  try { return await D.prepare(sql).bind(...args).run(); } catch (e) { return null; }
+}
+async function batch(D, statements) {
+  try { await D.batch(statements); return true; } catch (e) { return false; }
+}
+
+async function kvGet(env, key) {
+  if (!env.META_KV || !env.META_KV.get) return null;
+  try {
+    const v = await env.META_KV.get(key, 'json');
+    return (v && typeof v === 'object') ? v : null;
+  } catch (e) { return null; }
+}
+/** Only called on a real version change: KV allows 1 write/second/key. */
+async function kvPut(env, key, value) {
+  if (!env.META_KV || !env.META_KV.put) return false;
+  try { await env.META_KV.put(key, JSON.stringify(value), { expirationTtl: 600 }); return true; }
+  catch (e) { return false; }
 }
 
 /* ---------------- read real state from GitHub ---------------- */
 
-// Manifest in the repo (the APP's current update source).
 async function remoteManifest() {
   const d = await getJson(RAW_JSON);
   if (!d.version) throw new Error('Repo manifest has no version');
   return d;
 }
 
-// Latest release asset (the real "is there an APK" check).
 async function githubRelease() {
   const d = await getJson(GH_API);
   const assets = Array.isArray(d.assets) ? d.assets : [];
   const apk = assets.find(a => /\.apk$/i.test(a.name || ''));
+  let digest = apk && apk.digest ? String(apk.digest).replace(/^sha256:/i, '').toLowerCase() : '';
+  if (digest && !/^[0-9a-f]{64}$/.test(digest)) digest = '';
   return {
     tag: d.tag_name || '',
     version: String(d.tag_name || '').replace(/^v/, ''),
-    publishedAt: (d.published_at || '').slice(0, 10),
+    publishedAt: d.published_at || '',
     apkName: apk ? apk.name : '',
     apkUrl: apk ? apk.browser_download_url : '',
-    size: apk ? apk.size : 0,
-    digest: apk ? (apk.digest || '') : '',
+    size: apk ? (apk.size || 0) : 0,
+    digest,
     notes: d.body || ''
   };
 }
 
 /** Rewrite the manifest so apk points at this site. */
-function localize(manifest, origin, tag, apkName) {
-  const d = JSON.parse(JSON.stringify(manifest));
+function localize(manifest, origin, tag, apkName, extra) {
+  const d = JSON.parse(JSON.stringify(manifest || {}));
   if (origin && apkName) {
-    d.apk = `${origin}/download/${tagOf(tag || manifest.version)}/${apkName}`;
+    d.apk = `${origin}/download/${tagOf(tag || d.version)}/${apkName}`;
     d.cfBase = origin;
     d.mirrorOf = RAW_JSON;
   }
   d.servedBy = 'cloudflare-pages-functions';
-  return d;
+  return Object.assign(d, extra || {});
 }
 
 /* ---------------- /api/status ---------------- */
 
 async function status(env, origin) {
   const checkedAt = new Date().toISOString();
-  const out = { ok: true, checkedAt, repo: `${OWNER}/${REPO}`, branch: BRANCH, origin: origin || '', r2: !!env.APK_BUCKET };
+  const out = { ok: true, checkedAt, repo: `${OWNER}/${REPO}`, branch: BRANCH, origin: origin || '',
+    d1: !!env.DB, kv: !!env.META_KV, r2: false };
   const tasks = [
     ['manifest', async () => { out.manifest = await remoteManifest(); }],
     ['release', async () => { out.release = await githubRelease(); }]
@@ -140,32 +202,57 @@ async function status(env, origin) {
   const results = await Promise.allSettled(tasks.map(([, f]) => f()));
   results.forEach((r, i) => { if (r.status === 'rejected') out[tasks[i][0] + 'Error'] = String(r.reason && r.reason.message || r.reason); });
 
-  out.state = await r2Json(env, STATE_KEY);
-  const localObj = out.release && out.release.apkName && env.APK_BUCKET
-    ? await r2Get(env, `releases/${tagOf(out.release.tag)}/${out.release.apkName}`) : null;
+  const D = await db(env);
+  let row = null;
+  if (D) {
+    row = await first(D, `SELECT r.tag, r.version, r.status, r.updated_at,
+                                 a.name AS apk_name, a.size, a.sha256, a.upstream_url
+                          FROM releases r JOIN assets a ON a.tag = r.tag
+                         WHERE r.status = 'ready'
+                         ORDER BY r.published_at DESC, r.updated_at DESC LIMIT 1`);
+  }
+  if (!row) row = await kvGet(env, KV_MANIFEST_KEY);
+  out.state = row ? {
+    version: row.version || '', tag: row.tag || '', apkName: row.apk_name || '',
+    size: row.size || 0, sha256: row.sha256 || '', syncedAt: new Date(row.updated_at || 0).toISOString()
+  } : null;
 
   const gv = (out.manifest && out.manifest.version) || (out.release && out.release.version) || '';
   const lv = out.state && out.state.version;
   out.githubVersion = gv;
   out.localVersion = lv || '';
-  out.needSync = !!(gv && (!lv || cmp(gv, lv) > 0 || !localObj));
-  out.hasLocalObject = !!localObj;
-  out.localSize = localObj ? (localObj.size || 0) : 0;
+  out.needSync = !!(gv && (!lv || cmp(gv, lv) > 0 || !out.state));
+  out.hasLocalObject = !!(row && row.upstream_url);
+  out.localSize = row ? (row.size || 0) : 0;
   out.downloadUrl = origin ? `${origin}/download/${tagOf(gv)}/${(out.release && out.release.apkName) || ''}` : '';
   return out;
 }
 
-/* ---------------- /api/sync : pull and save on update ---------------- */
+/* ---------------- /api/sync : detect, pull metadata, save ---------------- */
+
+async function acquireLock(D) {
+  if (!D) return '';
+  const now = Date.now(), owner = crypto.randomUUID(), exp = now + 120000;
+  await run(D, `INSERT OR IGNORE INTO sync_locks(name, owner, expires_at, updated_at)
+                VALUES('default', '', 0, ?)`, now);
+  const r = await run(D, `UPDATE sync_locks SET owner=?, expires_at=?, updated_at=?
+                          WHERE name='default' AND expires_at < ?`, owner, exp, now, now);
+  const changes = r && (r.meta && r.meta.changes !== undefined ? r.meta.changes : r.changes);
+  return changes === 0 ? null : owner;   // null = another sync is running
+}
 
 async function sync(env, origin) {
   const t0 = Date.now();
   const log = [];
   const say = m => log.push(m);
-  if (!env.APK_BUCKET) {
-    return { ok: false, changed: false, needBinding: true,
-      log: ['未绑定 R2 桶（APK_BUCKET）：只能实时检测，无法拉取保存。请在 Pages 项目里绑定（见部署说明）。'],
-      checkedAt: new Date().toISOString() };
-  }
+  const done = o => Object.assign({ ok: true, changed: false, log,
+    ms: Date.now() - t0, checkedAt: new Date().toISOString() }, o);
+
+  const D = await db(env);
+  const owner = await acquireLock(D);
+  if (owner === null) return done({ skipped: 'locked' });
+  const releaseLock = async () => { if (owner) await run(D, `UPDATE sync_locks SET owner='', expires_at=0
+    WHERE name='default' AND owner=?`, owner); };
 
   let manifest, release;
   try {
@@ -173,108 +260,171 @@ async function sync(env, origin) {
     say(`读取仓库清单成功：v${manifest.version}（code ${manifest.versionCode || '-'}）`);
     say(`读取 GitHub Releases 成功：tag ${release.tag || '(none)'}，APK ${release.apkName || '(none)'}`);
   } catch (e) {
-    return { ok: false, changed: false, log: [...log, '读取 GitHub 失败：' + String(e && e.message || e)], checkedAt: new Date().toISOString() };
+    await releaseLock();
+    return { ok: false, changed: false, log: [...log, '读取 GitHub 失败：' + String(e && e.message || e)],
+      ms: Date.now() - t0, checkedAt: new Date().toISOString() };
   }
 
   const version = manifest.version || release.version;
   const tag = tagOf(release.tag || version);
   const apkName = release.apkName || (manifest.apk || '').split('/').pop() || `yueshen-kernel-${tag}.apk`;
   const apkUrl = release.apkUrl || manifest.apk || `${APK_DOWNLOAD_TPL}${tag}/${apkName}`;
-  const key = `releases/${tag}/${apkName}`;
-  const state = await r2Json(env, STATE_KEY);
-  const existing = await r2Get(env, key);
+  const size = release.size || 0;
+  const digest = release.digest || (manifest.sha256 ? String(manifest.sha256).toLowerCase() : '');
 
-  if (state && state.version === version && existing && state.key === key) {
-    say(`已是最新：v${version} 已保存在 R2（${key}），无需重复拉取`);
-    const m = await r2Json(env, MANIFEST_KEY);
-    return { ok: true, changed: false, version, tag, key, size: existing.size || 0,
-      sha256: state.sha256 || '', manifest: m, log, ms: Date.now() - t0, checkedAt: new Date().toISOString() };
-  }
-
-  say(`发现新版本 v${version}，开始从 GitHub 拉取 ${apkName} …`);
-  let buf;
-  try {
-    const r = await fetch(apkUrl, {
-      headers: { 'User-Agent': 'YueShen-Update-Mirror/1.0' },
-      signal: AbortSignal.timeout(120000)
-    });
-    if (!r.ok) throw new Error(`下载返回 HTTP ${r.status}`);
-    buf = await r.arrayBuffer();
-    if (!buf.byteLength) throw new Error('下载内容为空');
-    say(`下载完成：${buf.byteLength} 字节`);
-  } catch (e) {
+  if (!TAG_RE.test(tag) || !safeName(apkName)) {
+    await releaseLock();
     return { ok: false, changed: false, version, tag,
-      log: [...log, '拉取失败：' + String(e && e.message || e)], ms: Date.now() - t0, checkedAt: new Date().toISOString() };
+      log: [...log, '版本标签或文件名不合法，已阻止保存'], ms: Date.now() - t0, checkedAt: new Date().toISOString() };
   }
-
-  const digest = await sha256Hex(buf);
-  // If the manifest declares sha256, verify before saving (prevents tampering).
-  if (manifest.sha256 && String(manifest.sha256).toLowerCase() !== digest) {
+  if (manifest.sha256 && digest && String(manifest.sha256).toLowerCase() !== digest) {
+    await releaseLock();
     return { ok: false, changed: false, version, tag,
       log: [...log, `SHA-256 不匹配，已阻止保存：期望 ${manifest.sha256}，实得 ${digest}`],
       ms: Date.now() - t0, checkedAt: new Date().toISOString() };
   }
-  say(`SHA-256：${digest}`);
 
-  await env.APK_BUCKET.put(key, buf, {
-    httpMetadata: { contentType: 'application/vnd.android.package-archive', contentDisposition: `attachment; filename="${apkName}"` },
-    customMetadata: { version, tag, source: apkUrl, sha256: digest }
-  });
-  say(`已保存到 R2：${key}`);
+  const existing = D ? await first(D, `SELECT r.tag, r.version, a.name, a.sha256, a.upstream_url
+      FROM releases r JOIN assets a ON a.tag=r.tag WHERE r.status='ready' AND a.tag=? AND a.name=?`, tag, apkName) : null;
+  if (existing && existing.version === version && (!digest || existing.sha256 === digest)) {
+    say(`已是最新：v${version} 已记录在 D1，无需重复拉取`);
+    await releaseLock();
+    const cached = await kvGet(env, KV_MANIFEST_KEY);
+    return done({ version, tag, size: existing.size || size, sha256: existing.sha256 || digest, manifest: cached });
+  }
 
+  say(`发现新版本 v${version}，开始从 GitHub 拉取安装包信息 …`);
   const localized = localize(manifest, origin, tag, apkName);
-  if (!localized.sha256) localized.sha256 = digest;   // fill in the real digest when blank
+  if (!localized.sha256) localized.sha256 = digest;   // fill in the real digest when provided
   localized.syncedAt = new Date().toISOString();
-  await env.APK_BUCKET.put(MANIFEST_KEY, JSON.stringify(localized, null, 2) + '\n', {
-    httpMetadata: { contentType: 'application/json; charset=utf-8' }
-  });
-  await env.APK_BUCKET.put(STATE_KEY, JSON.stringify({
-    version, tag, key, apkName, size: buf.byteLength, sha256: digest,
-    syncedAt: localized.syncedAt, source: apkUrl
-  }, null, 2) + '\n', { httpMetadata: { contentType: 'application/json; charset=utf-8' } });
-  say('已更新 /update.json 与 state.json，APP 可从本站拉取');
 
-  return { ok: true, changed: true, version, tag, key, size: buf.byteLength, sha256: digest,
-    manifest: localized, log, ms: Date.now() - t0, checkedAt: new Date().toISOString() };
+  if (D) {
+    const now = Date.now();
+    const okWrite = await batch(D, [
+      D.prepare(`INSERT OR REPLACE INTO releases
+        (tag, version, version_code, manifest_json, status, published_at, created_at, updated_at)
+        VALUES(?, ?, ?, ?, 'ready', ?, ?, ?)`)
+        .bind(tag, version, manifest.versionCode || 0, JSON.stringify(manifest),
+              Date.parse(release.publishedAt) || now, now, now),
+      D.prepare(`INSERT OR REPLACE INTO assets (tag, name, size, sha256, upstream_url)
+        VALUES(?, ?, ?, ?, ?)`).bind(tag, apkName, size, digest, apkUrl),
+      D.prepare(`UPDATE releases SET status='archived' WHERE tag<>? AND status='ready'`).bind(tag)
+    ]);
+    if (!okWrite) {
+      await releaseLock();
+      return { ok: false, changed: false, version, tag,
+        log: [...log, '写入 D1 失败，已阻止发布新版本'], ms: Date.now() - t0, checkedAt: new Date().toISOString() };
+    }
+    say(`已把 v${version} 的版本信息保存到 D1（releases / assets）`);
+  }
+  await kvPut(env, KV_MANIFEST_KEY, localized);
+  await kvPut(env, KV_RESOLVE_PREFIX + tag + ':' + apkName,
+    { tag, name: apkName, upstream_url: apkUrl, size, sha256: digest });
+  say('已更新本站 /update.json 缓存，APP 可从本站 /download/ 拉取安装包');
+  await releaseLock();
+
+  return done({ changed: true, version, tag, size, sha256: digest, manifest: localized });
 }
 
 /* ---------------- /update.json : manifest for the APP ---------------- */
 
-async function manifestResponse(env, origin) {
-  const local = await r2Json(env, MANIFEST_KEY);
-  if (local && local.version) {
-    return json(local, { 'Cache-Control': 'public, max-age=60', 'X-Update-Source': 'r2-mirror', 'ETag': `"${local.version}-${local.syncedAt || ''}"` });
+async function manifestResponse(request, env, origin) {
+  const D = await db(env);
+  let doc = null, source = '';
+  if (D) {
+    const row = await first(D, `SELECT r.tag, r.version, r.manifest_json, a.name AS apk_name,
+                                       a.sha256, a.size, a.upstream_url
+                                FROM releases r JOIN assets a ON a.tag = r.tag
+                               WHERE r.status = 'ready'
+                               ORDER BY r.published_at DESC, r.updated_at DESC LIMIT 1`);
+    if (row && row.manifest_json) {
+      try {
+        doc = localize(JSON.parse(row.manifest_json), origin, row.tag, row.apk_name);
+        if (!doc.sha256) doc.sha256 = row.sha256 || '';
+        doc.syncedAt = new Date().toISOString();
+        source = 'd1-mirror';
+      } catch (e) { doc = null; }
+    }
   }
-  // No R2 yet: forward in realtime so this URL always works.
-  try {
-    const m = await remoteManifest();
-    const rel = await githubRelease().catch(() => null);
-    const d = localize(m, origin, rel && rel.tag, rel && rel.apkName);
-    return json(d, { 'Cache-Control': 'public, max-age=60', 'X-Update-Source': 'github-raw-realtime' });
-  } catch (e) {
-    return json({ ok: false, error: String(e && e.message || e), source: RAW_JSON }, { 'Cache-Control': 'no-store' }, 502);
+  if (!doc) { doc = await kvGet(env, KV_MANIFEST_KEY); if (doc) source = 'kv-cache'; }
+  if (!doc) {
+    try {
+      const m = await remoteManifest();
+      const rel = await githubRelease().catch(() => null);
+      doc = localize(m, origin, rel && rel.tag, rel && rel.apkName);
+      source = 'github-raw-realtime';
+    } catch (e) {
+      return json({ ok: false, error: String(e && e.message || e), source: RAW_JSON },
+        { 'Cache-Control': 'no-store' }, 502);
+    }
   }
+  const etag = `"${doc.version}-${String(doc.sha256 || '').slice(0, 16)}-${doc.publishedAt || ''}"`;
+  const cache = 'public, max-age=0, s-maxage=60, must-revalidate';
+  if (request.headers.get('if-none-match') === etag) {
+    return new Response(null, { status: 304, headers: { 'ETag': etag, 'Cache-Control': cache, 'X-Update-Source': source } });
+  }
+  return json(doc, { 'Cache-Control': cache, 'X-Update-Source': source, 'ETag': etag });
 }
 
-/* ---------------- /download/<tag>/<apk> ---------------- */
+/* ---------------- /download/<tag>/<apk> : stream from GitHub ---------------- */
 
-async function download(pathname, env) {
+async function download(request, pathname, env) {
   const m = pathname.match(/^\/download\/([^/]+)\/([^/]+)$/);
   if (!m) return new Response('路径格式应为 /download/<tag>/<apk>', { status: 400 });
-  const tag = decodeURIComponent(m[1]), name = decodeURIComponent(m[2]);
-  const obj = await r2Get(env, `releases/${tag}/${name}`);
-  if (obj) {
-    const h = new Headers();
-    h.set('Content-Type', 'application/vnd.android.package-archive');
-    h.set('Content-Disposition', `attachment; filename="${name}"`);
-    h.set('Cache-Control', 'public, max-age=86400');
-    h.set('X-Served-By', 'cloudflare-r2');
-    if (obj.size) h.set('Content-Length', String(obj.size));
-    return new Response(obj.body, { status: 200, headers: h });
+  let tag, name;
+  try { tag = decodeURIComponent(m[1]); name = decodeURIComponent(m[2]); }
+  catch (e) { return new Response('路径编码不合法', { status: 400 }); }
+  if (!TAG_RE.test(tag) || !safeName(name)) return new Response('路径不合法', { status: 400 });
+  if (request.method !== 'GET' && request.method !== 'HEAD') return new Response('Method Not Allowed', { status: 405 });
+
+  const D = await db(env);
+  let asset = null;
+  if (D) {
+    asset = await first(D, `SELECT a.name, a.size, a.sha256, a.upstream_url
+      FROM assets a JOIN releases r ON r.tag=a.tag
+     WHERE r.status='ready' AND a.tag=? AND a.name=?`, tag, name);
   }
-  // Not stored locally: fall back to the GitHub direct link, never a dead link.
-  const fallback = `${APK_DOWNLOAD_TPL}${tag}/${name}`;
-  return new Response(null, { status: 302, headers: { 'Location': fallback, 'Cache-Control': 'no-store', 'X-Fallback': 'github' } });
+  if (!asset) asset = await kvGet(env, KV_RESOLVE_PREFIX + tag + ':' + name);
+  if (!asset || !asset.upstream_url) {
+    // Not registered yet: keep the original contract, never a dead link.
+    return new Response(null, { status: 302, headers: {
+      'Location': `${APK_DOWNLOAD_TPL}${tag}/${name}`, 'Cache-Control': 'no-store', 'X-Fallback': 'github' } });
+  }
+
+  const upstreamHeaders = new Headers();
+  for (const h of ['range', 'if-range', 'if-none-match']) {
+    const v = request.headers.get(h);
+    if (v) upstreamHeaders.set(h, v);
+  }
+  upstreamHeaders.set('User-Agent', 'YueShen-Update-Mirror/1.0');
+  let upstream;
+  try {
+    upstream = await fetch(asset.upstream_url, {
+      method: request.method === 'HEAD' ? 'HEAD' : 'GET',
+      headers: upstreamHeaders, redirect: 'follow', signal: AbortSignal.timeout(60000)
+    });
+  } catch (e) {
+    return new Response(null, { status: 302, headers: {
+      'Location': `${APK_DOWNLOAD_TPL}${tag}/${name}`, 'Cache-Control': 'no-store', 'X-Fallback': 'upstream-error' } });
+  }
+  if (!upstream.ok && upstream.status !== 304) {
+    return new Response(null, { status: 302, headers: {
+      'Location': `${APK_DOWNLOAD_TPL}${tag}/${name}`, 'Cache-Control': 'no-store', 'X-Fallback': 'upstream-' + upstream.status } });
+  }
+
+  const out = new Headers();
+  for (const h of ['content-type', 'content-disposition', 'content-length',
+                   'content-range', 'etag', 'last-modified', 'accept-ranges']) {
+    const v = upstream.headers.get(h);
+    if (v) out.set(h, v);
+  }
+  if (!out.has('content-type')) out.set('Content-Type', 'application/vnd.android.package-archive');
+  if (!out.has('content-disposition')) out.set('Content-Disposition', `attachment; filename="${name}"`);
+  out.set('Cache-Control', 'private, no-store');
+  out.set('X-Served-By', 'cloudflare-d1-stream');
+  if (asset.sha256) out.set('X-Content-Sha256', asset.sha256);
+  return new Response(request.method === 'HEAD' || upstream.status === 304 ? null : upstream.body,
+    { status: upstream.status, headers: out });
 }
 
 /* ---------------- /api/probe : test every source ---------------- */
@@ -327,11 +477,11 @@ export async function onRequest(ctx) {
     // Sync: verify only when a key is configured, so Cron Worker / CI still work.
     if (p === '/api/sync' && env.CONSOLE_KEY && !consoleAllowed(request, env)) return notFound();
 
-    if (p === '/update.json') return await manifestResponse(env, origin);
+    if (p === '/update.json') return await manifestResponse(request, env, origin);
     if (p === '/api/status') return json(await status(env, origin), { 'Cache-Control': 'no-store' });
     if (p === '/api/sync') return json(await sync(env, origin), { 'Cache-Control': 'no-store' });
     if (p === '/api/probe') return json(await probe(origin), { 'Cache-Control': 'no-store' });
-    if (p.startsWith('/download/')) return await download(p, env);
+    if (p.startsWith('/download/')) return await download(request, p, env);
     return ctx.next();   // everything else is a Pages static asset
   } catch (e) {
     return json({ ok: false, error: String(e && e.message || e), path: p }, { 'Cache-Control': 'no-store' }, 500);

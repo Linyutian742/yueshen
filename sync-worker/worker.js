@@ -1,11 +1,11 @@
 // YueShen Kernel - scheduled sync trigger.
 // Single job: call the mirror site's /api/sync on a cron.
-// The real work (detect GitHub -> pull APK -> save to R2) is done by Pages Functions,
-// so R2 is bound only once on the Pages project and this Worker needs no R2 binding.
+// The real work (detect GitHub -> save version metadata to D1/KV) is done by Pages
+// Functions, so this Worker needs no D1, KV or R2 binding.
 
 export default {
   async scheduled(controller, env, ctx) {
-    // Every 30 minutes; /api/sync skips downloading when already up to date.
+    // Every 30 minutes; /api/sync is idempotent and skips unchanged versions.
     ctx.waitUntil(trigger(env));
   },
 

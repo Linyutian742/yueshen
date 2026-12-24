@@ -204,15 +204,15 @@ td{padding:6px 4px;border-bottom:1px dashed var(--line);vertical-align:top}td:fi
 
   function doSync(auto) {
     if (S.degraded) {
-      note('warn', '当前是<b>纯前端模式</b>：能检测版本，但无法把安装包保存到本站。需部署 Pages Functions 并绑定 R2 桶（见部署说明）。');
+      note('warn', '当前是<b>纯前端模式</b>：能检测版本，但无法把版本信息保存到本站。需部署 Pages Functions 并绑定 D1 与 KV（见部署说明）。');
       log('已跳过拉取：纯前端模式无存储能力');
       return Promise.resolve(null);
     }
     log((auto ? '自动' : '手动') + '触发 /api/sync …');
     return api('/api/sync', 180000).then(function (d) {
       (d.log || []).forEach(function (l) { log('  ' + l); });
-      if (d.needBinding) { note('warn', '未绑定 R2 桶（<code>APK_BUCKET</code>）：只能实时检测，无法拉取保存。'); return d; }
-      if (d.changed) note('', '✅ 已把 <b>v' + esc(d.version) + '</b> 拉取保存到本站（' + fmtSize(d.size) + '），APP 现在可从 <code>/download/</code> 拉取。');
+      if (d.needBinding) { note('warn', '未绑定 <code>DB</code> / <code>META_KV</code>：只能实时检测，无法保存版本信息。'); return d; }
+      if (d.changed) note('', '✅ 已把 <b>v' + esc(d.version) + '</b> 的版本信息保存到本站（' + fmtSize(d.size) + '），APP 现在可从 <code>/download/</code> 拉取。');
       else if (d.ok) note('', '已是最新版本 <b>v' + esc(d.version) + '</b>，无需重复拉取。');
       else note('err', '拉取未完成：' + esc((d.log || []).slice(-1)[0] || '未知原因'));
       return refresh(true);
@@ -272,8 +272,8 @@ td{padding:6px 4px;border-bottom:1px dashed var(--line);vertical-align:top}td:fi
     var lv = st.localVersion || (st.state && st.state.version) || '';
     txt('vGithub', gv ? 'v' + gv : '无 Release');
     txt('vTime', st.release && st.release.publishedAt ? st.release.publishedAt + ' 发布' : (st.checkedAt ? '检测于 ' + st.checkedAt.slice(0, 19).replace('T', ' ') : ''));
-    txt('vLocal', lv ? 'v' + lv : (st.r2 ? '尚未保存' : '未启用存储'));
-    txt('vMode', st.degraded ? '纯前端直连' : (st.r2 ? 'Pages + R2' : 'Pages 实时转发'));
+    txt('vLocal', lv ? 'v' + lv : ((st.d1 || st.kv || st.r2) ? '尚未保存' : '未启用存储'));
+    txt('vMode', st.degraded ? '纯前端直连' : ((st.d1 || st.r2) ? 'Pages + D1/KV' : 'Pages 实时转发'));
     var size = (st.localSize || (st.release && st.release.size) || (st.state && st.state.size) || 0);
     txt('vSize', fmtSize(size));
     var sha = (st.state && st.state.sha256) || (m && m.sha256) || '';
@@ -291,7 +291,7 @@ td{padding:6px 4px;border-bottom:1px dashed var(--line);vertical-align:top}td:fi
     txt('cronNote', st.degraded ? '当前未部署服务端定时任务；部署 Cron Worker 后每 30 分钟会自动检测并拉取，本页无需打开。' : '服务端另有定时同步（每 30 分钟），即使本页未打开也会自动检测并拉取。');
 
     if (st.degraded) {
-      note('warn', 'GitHub 检测到 <b>' + (gv ? 'v' + esc(gv) : '最新版本') + '</b>。当前是<b>纯前端模式</b>，只能检测、不能把安装包保存到本站；部署 Pages Functions + R2 后即会自动拉取保存。');
+      note('warn', 'GitHub 检测到 <b>' + (gv ? 'v' + esc(gv) : '最新版本') + '</b>。当前是<b>纯前端模式</b>，只能检测、不能把版本信息保存到本站；部署 Pages Functions 并绑定 D1/KV 后即会自动拉取保存。');
     } else if (st.needSync) {
       note('warn', '⚠ GitHub 有 <b>v' + esc(gv) + '</b>，本站' + (lv ? '还是 v' + esc(lv) : '尚未保存') + '，正在/等待自动拉取保存。');
     } else if (st.hasLocalObject) {

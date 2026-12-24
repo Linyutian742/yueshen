@@ -8,15 +8,27 @@
   "pages_build_output_dir": "./public",
   "compatibility_date": "2026-12-01",
 
-  // R2 binding used by functions/[[path]].js to store pulled APK files.
-  // Replace bucket_name with your own bucket, or leave it empty to let
-  // Wrangler auto-provision a bucket (see Wrangler automatic provisioning).
-  "r2_buckets": [
-    {
-      "binding": "APK_BUCKET",
-      "bucket_name": "yueshen-apk"
-    }
-  ],
+  // No R2 bucket: D1 stores version metadata, Workers KV caches small JSON,
+  // and /download/ streams the GitHub Release asset. No credit card needed.
+  //
+  // Bind D1 + KV in the Pages project (Settings -> Functions) with the exact
+  // binding names DB and META_KV. The Functions treat both bindings as
+  // OPTIONAL, so deploying this file alone never fails on a missing ID.
+  //
+  // To manage bindings in this file instead (official source-of-truth form),
+  // create the resources once, fill in the IDs, then uncomment:
+  //   "kv_namespaces": [
+  //     { "binding": "META_KV", "id": "<KV_NAMESPACE_ID>" }
+  //   ],
+  //   "d1_databases": [
+  //     { "binding": "DB", "database_name": "yueshen-mirror",
+  //       "database_id": "<D1_UUID>", "migrations_dir": "./migrations" }
+  //   ],
+  // Commands:
+  //   npx wrangler d1 create yueshen-mirror
+  //   npx wrangler kv namespace create META_KV
+  // Functions self-bootstrap the 3 tables on first use (idempotent DDL),
+  // so no migration file is needed for a fresh empty database.
 
   // Secrets must NOT live in this file. Set the console access key with:
   //   npx wrangler pages secret put CONSOLE_KEY --project-name yueshen-kernel

@@ -22,5 +22,5 @@
   // Secrets do not belong in this file. If the Pages project uses CONSOLE_KEY:
   //   npx wrangler secret put SYNC_KEY
   // and set it to the same value so /api/sync passes the access gate.
-  // This Worker needs no R2 binding; R2 is bound once on the Pages project.
+  // This Worker needs no D1 / KV / R2 binding.
 }
