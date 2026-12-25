@@ -428,6 +428,50 @@ async function manifestResponse(request, env, origin) {
    with complete:true AFTER, so readers never see a half-written copy. */
 
 const KV_APK_LOCK = 'apkcachelk:v1:';
+/* One shared wall-clock budget for ALL upstream candidates. Without it a
+   missing Release made us serially wait 30s + 6x8s = 78s and Cloudflare's
+   gateway killed the response with its own English 502 page. We now always
+   answer first, with our own Chinese 502, well inside the platform limit. */
+const UPSTREAM_BUDGET_MS = 9000;
+
+/** Two-tier race with ONE shared wall-clock budget.
+    Tier 1: the official GitHub asset alone (normal case = exactly 1 subrequest,
+    so no wasted quota). Tier 2: only when tier 1 failed, all CN mirrors at
+    once, capped by the remaining budget. The winner's body is left alive;
+    every loser is aborted. We always answer well inside the platform limit. */
+async function firstUsable(candidates, optFor, accept) {
+  const deadline = Date.now() + UPSTREAM_BUDGET_MS;
+  const left = () => Math.max(500, deadline - Date.now());
+  const ctrls = [];
+  const mk = i => { const c = new AbortController(); ctrls.push([i, c]); return c; };
+  const attempt = async (i, c, ms) => {
+    const t = setTimeout(() => { try { c.abort(); } catch (e) {} }, ms);
+    try {
+      const r = await fetch(candidates[i], { ...optFor(i), signal: c.signal });
+      if (!accept(r)) throw new Error('unusable');
+      return { r, i };
+    } catch (e) { return null; }
+    finally { clearTimeout(t); }
+  };
+
+  // Tier 1 - official only.
+  const c0 = mk(0);
+  const official = await attempt(0, c0, Math.min(6000, left()));
+  if (official) return official;
+  if (candidates.length === 1) return null;
+
+  // Tier 2 - mirrors concurrently, still inside the same total budget.
+  const tasks = candidates.slice(1).map((u, k) => attempt(k + 1, mk(k + 1), left()));
+  const anyP = Promise.any(tasks).then(v => v || Promise.reject(new Error('none'))).catch(() => null);
+  tasks.forEach(t => t.catch(() => {}));
+  let timer;
+  const budgetP = new Promise(res => { timer = setTimeout(() => res(null), left()); });
+  const out = await Promise.race([anyP, budgetP]);
+  clearTimeout(timer);
+  const keep = out ? out.i : -1;
+  ctrls.forEach(([i, c]) => { if (i !== keep) { try { c.abort(); } catch (e) {} } });
+  return out;
+}
 
 function parseRange(header, size) {
   if (!header || !size) return null;
@@ -502,19 +546,12 @@ async function ensureApkCached(env, tag, name, digest) {
 
   const upstreamUrl = `${APK_DOWNLOAD_TPL}${tag}/${name}`;
   const candidates = [upstreamUrl, ...MIRRORS.map(m => m + upstreamUrl)];
-  for (let i = 0; i < candidates.length; i++) {
-    let r;
-    try {
-      r = await fetch(candidates[i], {
-        headers: { 'User-Agent': 'YueShen-Update-Mirror/1.0' },
-        redirect: 'follow', signal: AbortSignal.timeout(i === 0 ? 30000 : 8000)
-      });
-    } catch (e) { continue; }
-    if (!r.ok || !r.body) continue;
-    const meta = await cacheUpstreamBody(env, tag, name, r.body, digest, upstreamUrl);
-    return meta ? 'cached' : 'failed';
-  }
-  return 'failed';
+  const win = await firstUsable(candidates,
+    () => ({ headers: { 'User-Agent': 'YueShen-Update-Mirror/1.0' }, redirect: 'follow' }),
+    r => r.ok && !!r.body);
+  if (!win) return 'failed';
+  const meta = await cacheUpstreamBody(env, tag, name, win.r.body, digest, upstreamUrl);
+  return meta ? 'cached' : 'failed';
 }
 
 /* ---------------- query-triggered auto check ----------------
@@ -688,16 +725,12 @@ async function download(request, pathname, env, ctx) {
   }
   upstreamHeaders.set('User-Agent', 'YueShen-Update-Mirror/1.0');
 
-  for (let i = 0; i < candidates.length; i++) {
-    let upstream;
-    try {
-      upstream = await fetch(candidates[i], {
-        method: request.method === 'HEAD' ? 'HEAD' : 'GET',
-        headers: upstreamHeaders, redirect: 'follow',
-        signal: AbortSignal.timeout(i === 0 ? 30000 : 8000)
-      });
-    } catch (e) { continue; }
-    if (!upstream.ok && upstream.status !== 304) continue;
+  const win = await firstUsable(candidates,
+    () => ({ method: request.method === 'HEAD' ? 'HEAD' : 'GET', headers: upstreamHeaders, redirect: 'follow' }),
+    r => r.ok || r.status === 304);
+  if (!win) return errorText('安装包源暂不可用，请稍后重试（本站不会跳转到外部地址）。', 502);
+  const i = win.i, upstream = win.r;
+  {
     // A partial (206) response must not be cached as the whole APK.
     const canCache = request.method !== 'HEAD' && upstream.status === 200 && !!upstream.body;
 
@@ -737,7 +770,6 @@ async function download(request, pathname, env, ctx) {
     }
     return new Response(body, { status: upstream.status, headers: out });
   }
-  return errorText('安装包源暂不可用，请稍后重试（本站不会跳转到外部地址）。', 502);
 }
 
 /* ---------------- /api/probe : test every source ---------------- */
