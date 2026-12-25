@@ -1,5 +1,13 @@
 {
   "version": 1,
-  "include": ["/*"],
-  "exclude": ["/", "/index.html"]
+  "include": [
+    "/update.json",
+    "/api/*",
+    "/download",
+    "/download/*",
+    "/console*",
+    "/mirror*",
+    "/_console"
+  ],
+  "exclude": []
 }

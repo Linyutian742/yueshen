@@ -401,7 +401,7 @@ footer{background:var(--deep);color:#8faeaa;padding:52px 0 30px;font-size:13px}
   <div class="wrap">
     <h2>现在就把控制权拿回来</h2>
     <p>开源、零依赖、不上传数据。下载后由系统弹出安装确认页，首次安装需允许「安装未知应用」。</p>
-    <a class="btn light" id="mainDl" href="https://github.com/Linyutian742/yueshen-app/releases">下载最新版 APK</a>
+    <a class="btn light" id="mainDl" href="/download">下载最新版 APK</a>
     <div class="cta-small" id="dlHint">Android 8.0（API 26）及以上 · MIT 开源协议</div>
   </div>
 </section>
@@ -442,10 +442,11 @@ footer{background:var(--deep);color:#8faeaa;padding:52px 0 30px;font-size:13px}
 (function(){
  'use strict';
  var $=function(id){return document.getElementById(id);};
- var GH='https://github.com/Linyutian742/yueshen-app/releases';
  // 官网只读取公开的更新清单用于展示版本，不触碰任何运维/同步接口
  function fallback(){ $('ver').textContent='v1.0.1'; $('verDate').textContent='2026-12-13 发布';
-   $('notes').innerHTML='<li>更新链路测试版本</li><li>验证检查更新、版本号比对与镜像切换</li><li>修复系统信息读取与中文乱码问题</li>'; }
+   $('notes').innerHTML='<li>更新链路测试版本</li><li>验证检查更新、版本号比对与镜像切换</li><li>修复系统信息读取与中文乱码问题</li>';
+   // 清单读不到时也只走本站 /download，绝不把浏览器送到外部地址
+   ['heroDl','updDl','mainDl'].forEach(function(id){var e=$(id);if(e)e.href='/download';}); }
  if(typeof fetch!=='function'||location.protocol==='file:'){fallback();return;}
  fetch('/update.json',{headers:{'Accept':'application/json'}})
   .then(function(r){if(!r.ok)throw new Error('HTTP '+r.status);return r.json();})
@@ -456,8 +457,11 @@ footer{background:var(--deep);color:#8faeaa;padding:52px 0 30px;font-size:13px}
     var ns=Array.isArray(d.changelog)?d.changelog:[];
     if(ns.length)$('notes').innerHTML=ns.map(function(x){return '<li>'+String(x).replace(/[<>&]/g,function(c){return {'<':'&lt;','>':'&gt;','&':'&amp;'}[c];})+'</li>';}).join('');
     var apk=d.apk||'';
-    if(apk){['heroDl','updDl','mainDl'].forEach(function(id){var e=$(id);if(e)e.href=apk;});
-      $('dlHint').textContent='Android 8.0（API 26）及以上 · MIT 开源协议 · v'+v;}
+    // 只接受本站 /download/ 链接；任何外部地址一律改回同域入口
+    var local=apk && /(^\/download\/|^https?:\/\/[^/]+\/download\/)/.test(apk) ? apk : '/download';
+    if(local.indexOf('://')>=0){var u=new URL(local,location.href);local=u.origin===location.origin?u.pathname+u.search:'/download';}
+    ['heroDl','updDl','mainDl'].forEach(function(id){var e=$(id);if(e){e.href=local;e.removeAttribute('target');}});
+    $('dlHint').textContent='Android 8.0（API 26）及以上 · MIT 开源协议 · v'+v;
   }).catch(function(){fallback();});
 })();
 </script>

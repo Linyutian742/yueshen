@@ -3,12 +3,13 @@
 //   - /functions lives at the Pages project root, not inside the static output dir.
 //   - onRequest(context) must return a Response or Promise<Response>.
 //   - File-based routing: [[path]].js matches any depth.
-// Routes: /update.json /api/status /api/sync /download/<tag>/<apk> /api/probe
+// Routes: /update.json /api/status /api/sync /api/probe /download[/<tag>/<apk>]
 // Storage: D1 (metadata, binding DB) + Workers KV (small JSON cache, binding META_KV).
-// APK bytes are NEVER copied into D1/KV: KV caps a value at 25 MiB and D1 a row
-// at 2 MB. /download/ streams the GitHub Release asset through this site.
+// APK bytes are cached in KV as ONE value (25 MiB cap, APK <10 MB): no chunking,
+// no history. /download/ serves that local copy; on a miss it proxies the
+// release and saves one copy for all later users.
 // Both bindings are OPTIONAL: without them the site degrades to realtime
-// GitHub detection + 302 fallback, so deployment never fails on a missing ID.
+// GitHub detection + same-origin proxying, so deployment never fails on a missing ID.
 
 const OWNER = 'Linyutian742';
 const REPO = 'yueshen-app';
@@ -27,7 +28,18 @@ const MIRRORS = [
 const TIMEOUT = 8000;
 const KV_MANIFEST_KEY = 'manifest:v1';
 const KV_RESOLVE_PREFIX = 'resolve:v1:';
+/* APK byte cache: KV caps a value at 25 MiB, so a release is split into
+   1 MiB chunks. D1 keeps only metadata; the bytes live here, on this site. */
+/* One APK is a few MB (<10 MB), well under the 25 MiB KV value cap: stored
+   as ONE key, no chunking, no history. A new version overwrites this key. */
+const KV_APK_KEY = 'apk:v1:current';       // -> ArrayBuffer (the whole APK)
+const KV_APK_META_KEY = 'apkmeta:v1:current'; // -> {complete,tag,name,size,sha256,...}
+const KV_CHECK_KEY = 'check:v1';       // throttle for query-triggered GitHub polling
+const CHECK_INTERVAL = 1800000;        // 30 min: aligned with the Cron Worker, ~48 KV writes/day max
+const MAX_CACHE_BYTES = 24 * 1024 * 1024;  // KV single value cap is 25 MiB; leave 1 MiB headroom
+const EDGE_TTL = 'public, max-age=31536000, immutable';  // versioned URL -> CDN serves later users with ZERO invocations
 const TAG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+const APK_NAME_RE = /^yueshen-kernel-[A-Za-z0-9._-]+\.apk$/;
 
 /* Operations console: no link from the public site, 404 by default.
    Only reachable when CONSOLE_KEY is configured and the request carries a
@@ -150,6 +162,22 @@ async function kvPut(env, key, value) {
   try { await env.META_KV.put(key, JSON.stringify(value), { expirationTtl: 600 }); return true; }
   catch (e) { return false; }
 }
+/** Persistent JSON (no TTL): cache bookkeeping must outlive the 10-min manifest cache. */
+async function kvJsonPut(env, key, value) {
+  if (!env.META_KV || !env.META_KV.put) return false;
+  try { await env.META_KV.put(key, JSON.stringify(value)); return true; }
+  catch (e) { return false; }
+}
+async function kvBytes(env, key) {
+  if (!env.META_KV || !env.META_KV.get) return null;
+  try { return await env.META_KV.get(key, 'arrayBuffer'); } catch (e) { return null; }
+}
+async function kvBytesPut(env, key, buf) {
+  if (!env.META_KV || !env.META_KV.put) return false;
+  try { await env.META_KV.put(key, buf); return true; }
+  catch (e) { return false; }
+}
+const apkMeta = env => kvGet(env, KV_APK_META_KEY);
 
 /* ---------------- read real state from GitHub ---------------- */
 
@@ -189,6 +217,22 @@ function localize(manifest, origin, tag, apkName, extra) {
   return Object.assign(d, extra || {});
 }
 
+/** A cached manifest may have been built under another origin (e.g. pages.dev
+    before the custom domain was bound). Always re-point apk at THIS origin so
+    the APP and the website never hand the browser an external download URL. */
+function relocalizeApk(doc, origin) {
+  if (!origin || !doc) return doc;
+  const raw = String(doc.apk || '');
+  const m = raw.match(/\/download\/([^/]+)\/([^/]+)$/);
+  if (m) doc.apk = `${origin}/download/${m[1]}/${m[2]}`;
+  else if (raw) {
+    const name = raw.split('/').pop();
+    if (APK_NAME_RE.test(name)) doc.apk = `${origin}/download/${tagOf(doc.version)}/${name}`;
+  }
+  doc.cfBase = origin;
+  return doc;
+}
+
 /* ---------------- /api/status ---------------- */
 
 async function status(env, origin) {
@@ -224,6 +268,11 @@ async function status(env, origin) {
   out.needSync = !!(gv && (!lv || cmp(gv, lv) > 0 || !out.state));
   out.hasLocalObject = !!(row && row.upstream_url);
   out.localSize = row ? (row.size || 0) : 0;
+  const cm = (out.state && out.state.tag && out.state.apkName)
+    ? await apkMeta(env) : null;
+  out.hasLocalApk = !!(cm && cm.complete);
+  out.apkChunks = cm && cm.complete ? 1 : 0;
+  out.apkCachedAt = cm && cm.complete ? cm.cachedAt : '';
   out.downloadUrl = origin ? `${origin}/download/${tagOf(gv)}/${(out.release && out.release.apkName) || ''}` : '';
   return out;
 }
@@ -245,8 +294,10 @@ async function sync(env, origin) {
   const t0 = Date.now();
   const log = [];
   const say = m => log.push(m);
-  const done = o => Object.assign({ ok: true, changed: false, log,
-    ms: Date.now() - t0, checkedAt: new Date().toISOString() }, o);
+  let curTag = '', curApkName = '';
+  const done = o => Object.assign({ ok: true, changed: false, log, tag: curTag || undefined,
+    apkName: curApkName || undefined, ms: Date.now() - t0,
+    checkedAt: new Date().toISOString() }, o);
 
   const D = await db(env);
   const owner = await acquireLock(D);
@@ -269,6 +320,7 @@ async function sync(env, origin) {
   const tag = tagOf(release.tag || version);
   const apkName = release.apkName || (manifest.apk || '').split('/').pop() || `yueshen-kernel-${tag}.apk`;
   const apkUrl = release.apkUrl || manifest.apk || `${APK_DOWNLOAD_TPL}${tag}/${apkName}`;
+  curTag = tag; curApkName = apkName;
   const size = release.size || 0;
   const digest = release.digest || (manifest.sha256 ? String(manifest.sha256).toLowerCase() : '');
 
@@ -350,81 +402,342 @@ async function manifestResponse(request, env, origin) {
   if (!doc) {
     try {
       const m = await remoteManifest();
-      const rel = await githubRelease().catch(() => null);
-      doc = localize(m, origin, rel && rel.tag, rel && rel.apkName);
+      // Derive the APK name from the raw manifest: one fewer GitHub API call on
+      // a cold start (the unauthenticated releases API is limited to 60/hour).
+      const name = String(m.apk || '').split('/').pop() || '';
+      doc = localize(m, origin, m.version, APK_NAME_RE.test(name) ? name : '');
       source = 'github-raw-realtime';
     } catch (e) {
       return json({ ok: false, error: String(e && e.message || e), source: RAW_JSON },
         { 'Cache-Control': 'no-store' }, 502);
     }
   }
+  relocalizeApk(doc, origin);
   const etag = `"${doc.version}-${String(doc.sha256 || '').slice(0, 16)}-${doc.publishedAt || ''}"`;
-  const cache = 'public, max-age=0, s-maxage=60, must-revalidate';
+  const cache = 'public, max-age=0, s-maxage=300, must-revalidate';
   if (request.headers.get('if-none-match') === etag) {
     return new Response(null, { status: 304, headers: { 'ETag': etag, 'Cache-Control': cache, 'X-Update-Source': source } });
   }
   return json(doc, { 'Cache-Control': cache, 'X-Update-Source': source, 'ETag': etag });
 }
 
-/* ---------------- /download/<tag>/<apk> : stream from GitHub ---------------- */
+/* ---------------- APK byte cache in Workers KV (single value) ----------------
+   The APK is <10 MB and the KV value cap is 25 MiB, so one key holds the whole
+   file. No chunking and no history: a new release simply overwrites the key.
+   The meta key is invalidated BEFORE the bytes are written and only published
+   with complete:true AFTER, so readers never see a half-written copy. */
 
-async function download(request, pathname, env) {
-  const m = pathname.match(/^\/download\/([^/]+)\/([^/]+)$/);
-  if (!m) return new Response('路径格式应为 /download/<tag>/<apk>', { status: 400 });
-  let tag, name;
-  try { tag = decodeURIComponent(m[1]); name = decodeURIComponent(m[2]); }
-  catch (e) { return new Response('路径编码不合法', { status: 400 }); }
-  if (!TAG_RE.test(tag) || !safeName(name)) return new Response('路径不合法', { status: 400 });
-  if (request.method !== 'GET' && request.method !== 'HEAD') return new Response('Method Not Allowed', { status: 405 });
+const KV_APK_LOCK = 'apkcachelk:v1:';
 
+function parseRange(header, size) {
+  if (!header || !size) return null;
+  const m = /^bytes=(\d*)-(\d*)$/.exec(String(header).trim());
+  if (!m) return null;
+  let start, end;
+  if (m[1] === '') {
+    const n = Number(m[2]);
+    if (!n || n <= 0) return null;
+    start = Math.max(0, size - n); end = size - 1;
+  } else {
+    start = Number(m[1]);
+    end = m[2] === '' ? size - 1 : Math.min(Number(m[2]), size - 1);
+  }
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= size) return null;
+  return { start, end };
+}
+
+/** One KV read returns the whole cached APK; Range is sliced in memory. */
+function cachedBody(buf, start, end) {
+  return new Uint8Array(buf).slice(start, end + 1);
+}
+
+function apkHeaders(name, meta, range) {
+  const out = new Headers();
+  out.set('Content-Type', 'application/vnd.android.package-archive');
+  out.set('Content-Disposition', `attachment; filename="${name}"`);
+  out.set('Accept-Ranges', 'bytes');
+  out.set('Cache-Control', 'private, no-store');
+  out.set('X-Served-By', 'cloudflare-apk-cache');
+  out.set('X-Cache', 'HIT');
+  if (meta && meta.sha256) out.set('X-Content-Sha256', meta.sha256);
+  if (range) {
+    out.set('Content-Range', `bytes ${range.start}-${range.end}/${meta.size}`);
+    out.set('Content-Length', String(range.end - range.start + 1));
+  } else if (meta) out.set('Content-Length', String(meta.size));
+  return out;
+}
+
+/** Buffer once (<10 MB), then store ONE KV value. No chunk loop. */
+async function cacheUpstreamBody(env, tag, name, body, digest, upstream) {
+  if (!env.META_KV || !env.META_KV.put || !body) return null;
+  // Another isolate may have finished the same copy while we were fetching.
+  const done = await apkMeta(env);
+  if (done && done.complete && done.tag === tag && done.name === name) return done;
+  let buf;
+  try { buf = await new Response(body).arrayBuffer(); }
+  catch (e) { return null; }
+  if (!buf || !buf.byteLength || buf.byteLength > MAX_CACHE_BYTES) return null;
+  // Invalidate first: a concurrent reader must not pair old meta with new bytes.
+  await kvJsonPut(env, KV_APK_META_KEY,
+    { complete: false, tag, name, replacedAt: new Date().toISOString() });
+  if (!(await kvBytesPut(env, KV_APK_KEY, buf))) return null;
+  const meta = { complete: true, tag, name, chunks: 1, size: buf.byteLength,
+    sha256: digest || '', upstream: upstream || '', cachedAt: new Date().toISOString() };
+  if (!(await kvJsonPut(env, KV_APK_META_KEY, meta))) return null;
+  return meta;
+}
+
+async function cacheThrottled(env, tag, name) {
+  const lk = await kvGet(env, KV_APK_LOCK + tag + ':' + name);
+  return !!(lk && Date.now() - (lk.at || 0) < CHECK_INTERVAL);
+}
+
+/** Fetch the release bytes on the server and store one copy for all later users. */
+async function ensureApkCached(env, tag, name, digest) {
+  const existing = await apkMeta(env);
+  if (existing && existing.complete && existing.tag === tag && existing.name === name) return 'hit';
+  if (!env.META_KV || !env.META_KV.put) return 'no-kv';
+  if (await cacheThrottled(env, tag, name)) return 'throttled';
+  await kvPut(env, KV_APK_LOCK + tag + ':' + name, { at: Date.now() });
+
+  const upstreamUrl = `${APK_DOWNLOAD_TPL}${tag}/${name}`;
+  const candidates = [upstreamUrl, ...MIRRORS.map(m => m + upstreamUrl)];
+  for (let i = 0; i < candidates.length; i++) {
+    let r;
+    try {
+      r = await fetch(candidates[i], {
+        headers: { 'User-Agent': 'YueShen-Update-Mirror/1.0' },
+        redirect: 'follow', signal: AbortSignal.timeout(i === 0 ? 30000 : 8000)
+      });
+    } catch (e) { continue; }
+    if (!r.ok || !r.body) continue;
+    const meta = await cacheUpstreamBody(env, tag, name, r.body, digest, upstreamUrl);
+    return meta ? 'cached' : 'failed';
+  }
+  return 'failed';
+}
+
+/* ---------------- query-triggered auto check ----------------
+   Every /update.json request schedules (waitUntil) a throttled GitHub check.
+   If a newer release exists and its APK has no local copy, the upstream link
+   is recorded and this site proxies the bytes into its own single-value cache.
+   The current user keeps getting a fast normal response; the cache is ready
+   for every later user. */
+async function autoCheckOnQuery(env, origin) {
+  if (!env.META_KV || !env.META_KV.put) return { skipped: 'no-kv' };
+  const last = await kvGet(env, KV_CHECK_KEY);
+  const now = Date.now();
+  if (last && now - (last.at || 0) < CHECK_INTERVAL) return { skipped: 'throttled' };
+  await kvJsonPut(env, KV_CHECK_KEY, { at: now });   // no TTL: a 30-min lease must not expire in 10 min
+  try {
+    const r = await sync(env, origin);
+    if (!r.ok || !r.tag || !r.apkName) return { ok: false, reason: 'sync-failed' };
+    if (!TAG_RE.test(r.tag) || !APK_NAME_RE.test(r.apkName)) return { ok: false, reason: 'bad-name' };
+    const cached = await ensureApkCached(env, r.tag, r.apkName, r.sha256 || '');
+    return { ok: true, version: r.version, tag: r.tag, apkName: r.apkName, cache: cached };
+  } catch (e) {
+    return { ok: false, reason: String(e && e.message || e) };
+  }
+}
+
+/* ---------------- /download : same-origin streaming download ----------------
+   The browser NEVER navigates to github.com. Cache first; on a miss this site
+   proxies the upstream (GitHub, then CN mirrors), streams to the user AND
+   simultaneously saves one local copy for all later users. */
+
+/* ---------------- Cloudflare edge / region cache ----------------
+   caches.default is a zero-quota regional cache: a hit costs no KV read,
+   no GitHub subrequest and no D1 query. On top of that, a long public
+   Cache-Control lets the CDN answer later users without invoking this
+   Function at all (zero daily request-quota consumption). */
+function edgeCache() {
+  try { return (typeof caches !== 'undefined' && caches.default) ? caches.default : null; }
+  catch (e) { return null; }
+}
+async function cacheGet(url) {
+  const c = edgeCache(); if (!c) return null;
+  try { return await c.match(new Request(url, { method: 'GET' })); } catch (e) { return null; }
+}
+async function cachePut(url, headers, body) {
+  const c = edgeCache(); if (!c) return false;
+  try {
+    await c.put(new Request(url, { method: 'GET' }), new Response(body, { status: 200, headers }));
+    return true;
+  } catch (e) { return false; }
+}
+/** Stream a byte range out of a cached full body without buffering the APK. */
+function sliceBody(body, start, end) {
+  const reader = body.getReader();
+  let pos = 0;
+  return new ReadableStream({
+    async pull(c) {
+      for (;;) {
+        if (pos > end) { c.close(); return; }
+        const { done, value } = await reader.read();
+        if (done) { c.close(); return; }
+        const v = value instanceof Uint8Array ? value : new Uint8Array(value);
+        const from = Math.max(0, start - pos), to = Math.min(v.length, end - pos + 1);
+        if (to > from) c.enqueue(v.slice(from, to));
+        pos += v.length;
+        if (pos > end) { c.close(); return; }
+      }
+    },
+    cancel() { try { reader.cancel(); } catch (e) {} }
+  });
+}
+
+async function latestTarget(env) {
   const D = await db(env);
-  let asset = null;
   if (D) {
-    asset = await first(D, `SELECT a.name, a.size, a.sha256, a.upstream_url
-      FROM assets a JOIN releases r ON r.tag=a.tag
-     WHERE r.status='ready' AND a.tag=? AND a.name=?`, tag, name);
+    const row = await first(D, `SELECT r.tag, a.name FROM releases r JOIN assets a ON a.tag=r.tag
+       WHERE r.status='ready' ORDER BY r.published_at DESC, r.updated_at DESC LIMIT 1`);
+    if (row && row.tag && row.name) return { tag: row.tag, name: row.name };
   }
-  if (!asset) asset = await kvGet(env, KV_RESOLVE_PREFIX + tag + ':' + name);
-  if (!asset || !asset.upstream_url) {
-    // Not registered yet: keep the original contract, never a dead link.
-    return new Response(null, { status: 302, headers: {
-      'Location': `${APK_DOWNLOAD_TPL}${tag}/${name}`, 'Cache-Control': 'no-store', 'X-Fallback': 'github' } });
+  const cached = await kvGet(env, KV_MANIFEST_KEY);
+  if (cached && cached.apk) {
+    const m = String(cached.apk).match(/\/download\/([^/]+)\/([^/]+)$/);
+    if (m) { try { return { tag: decodeURIComponent(m[1]), name: decodeURIComponent(m[2]) }; } catch (e) {} }
+  }
+  try {
+    const [manifest, rel] = await Promise.all([remoteManifest(), githubRelease()]);
+    const tag = tagOf(rel.tag || manifest.version);
+    const name = rel.apkName || (manifest.apk || '').split('/').pop() || `yueshen-kernel-${tag}.apk`;
+    return { tag, name };
+  } catch (e) { return null; }
+}
+
+function errorText(msg, status) {
+  return new Response(msg + '\n', { status, headers: {
+    'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'
+  } });
+}
+
+async function download(request, pathname, env, ctx) {
+  if (request.method !== 'GET' && request.method !== 'HEAD') return errorText('Method Not Allowed', 405);
+  let tag, name;
+  if (pathname === '/download') {
+    const t = await latestTarget(env);
+    if (!t) return errorText('暂无可下载的安装包，请稍后再试。', 503);
+    tag = t.tag; name = t.name;
+  } else {
+    const m = pathname.match(/^\/download\/([^/]+)\/([^/]+)$/);
+    if (!m) return errorText('路径格式应为 /download/<tag>/<apk>', 400);
+    try { tag = decodeURIComponent(m[1]); name = decodeURIComponent(m[2]); }
+    catch (e) { return errorText('路径编码不合法', 400); }
+  }
+  if (!TAG_RE.test(tag) || !APK_NAME_RE.test(name) || !safeName(name)) return errorText('路径不合法', 400);
+
+  /* 0. Cloudflare edge cache: zero KV reads, zero D1, zero GitHub, zero writes. */
+  const cacheUrl = new URL(request.url).origin + `/download/${tag}/${name}`;
+  const edge = await cacheGet(cacheUrl);
+  if (edge && edge.body) {
+    const size = Number(edge.headers.get('content-length') || 0);
+    const range = size ? parseRange(request.headers.get('range'), size) : null;
+    const h = new Headers(edge.headers);
+    h.set('X-Cache', 'HIT');
+    if (range) {
+      h.set('Content-Range', `bytes ${range.start}-${range.end}/${size}`);
+      h.set('Content-Length', String(range.end - range.start + 1));
+      return new Response(request.method === 'HEAD' ? null : sliceBody(edge.body, range.start, range.end),
+        { status: 206, headers: h });
+    }
+    return new Response(request.method === 'HEAD' ? null : edge.body, { status: 200, headers: h });
   }
 
+  /* 1. Local copy exists: serve it, never touch GitHub. */
+  const meta = await apkMeta(env);
+  if (meta && meta.complete && meta.tag === tag && meta.name === name && meta.size > 0) {
+    const buf = await kvBytes(env, KV_APK_KEY);       // one KV read for the whole APK
+    if (buf && buf.byteLength === meta.size) {
+      const range = parseRange(request.headers.get('range'), meta.size);
+      const h = apkHeaders(name, meta, range);
+      const body = request.method === 'HEAD' ? null
+        : (range ? cachedBody(buf, range.start, range.end) : new Uint8Array(buf));
+      // Warm the edge/region cache on the way out: every later user costs 0 calls.
+      if (!range && body) {
+        h.set('Cache-Control', EDGE_TTL);
+        h.set('X-Cached-By', 'edge-cdn');
+        const [toUser, toEdge] = new Response(body).body.tee();
+        const job = cachePut(cacheUrl, h, toEdge);
+        if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(job);
+        return new Response(toUser, { status: 200, headers: h });
+      }
+      return new Response(body, { status: range ? 206 : 200, headers: h });
+    }
+  }
+
+  /* 2. Cache miss: proxy upstream and save a copy at the same time. */
+  const D = await db(env);
+  let digest = '';
+  if (D) {
+    const a = await first(D, `SELECT a.sha256 FROM assets a JOIN releases r ON r.tag=a.tag
+       WHERE r.status='ready' AND a.tag=? AND a.name=?`, tag, name);
+    if (a && a.sha256) digest = a.sha256;
+  }
+  if (!digest) {
+    const r = await kvGet(env, KV_RESOLVE_PREFIX + tag + ':' + name);
+    if (r && r.sha256) digest = r.sha256;
+  }
+
+  const upstreamUrl = `${APK_DOWNLOAD_TPL}${tag}/${name}`;
+  const candidates = [upstreamUrl, ...MIRRORS.map(m => m + upstreamUrl)];
   const upstreamHeaders = new Headers();
   for (const h of ['range', 'if-range', 'if-none-match']) {
     const v = request.headers.get(h);
     if (v) upstreamHeaders.set(h, v);
   }
   upstreamHeaders.set('User-Agent', 'YueShen-Update-Mirror/1.0');
-  let upstream;
-  try {
-    upstream = await fetch(asset.upstream_url, {
-      method: request.method === 'HEAD' ? 'HEAD' : 'GET',
-      headers: upstreamHeaders, redirect: 'follow', signal: AbortSignal.timeout(60000)
-    });
-  } catch (e) {
-    return new Response(null, { status: 302, headers: {
-      'Location': `${APK_DOWNLOAD_TPL}${tag}/${name}`, 'Cache-Control': 'no-store', 'X-Fallback': 'upstream-error' } });
-  }
-  if (!upstream.ok && upstream.status !== 304) {
-    return new Response(null, { status: 302, headers: {
-      'Location': `${APK_DOWNLOAD_TPL}${tag}/${name}`, 'Cache-Control': 'no-store', 'X-Fallback': 'upstream-' + upstream.status } });
-  }
 
-  const out = new Headers();
-  for (const h of ['content-type', 'content-disposition', 'content-length',
-                   'content-range', 'etag', 'last-modified', 'accept-ranges']) {
-    const v = upstream.headers.get(h);
-    if (v) out.set(h, v);
+  for (let i = 0; i < candidates.length; i++) {
+    let upstream;
+    try {
+      upstream = await fetch(candidates[i], {
+        method: request.method === 'HEAD' ? 'HEAD' : 'GET',
+        headers: upstreamHeaders, redirect: 'follow',
+        signal: AbortSignal.timeout(i === 0 ? 30000 : 8000)
+      });
+    } catch (e) { continue; }
+    if (!upstream.ok && upstream.status !== 304) continue;
+    // A partial (206) response must not be cached as the whole APK.
+    const canCache = request.method !== 'HEAD' && upstream.status === 200 && !!upstream.body;
+
+    const out = new Headers();
+    for (const h of ['content-length', 'content-range', 'etag', 'last-modified', 'accept-ranges']) {
+      const v = upstream.headers.get(h);
+      if (v) out.set(h, v);
+    }
+    out.set('Content-Type', 'application/vnd.android.package-archive');
+    out.set('Content-Disposition', `attachment; filename="${name}"`);
+    out.set('X-Served-By', 'cloudflare-same-origin-stream');
+    out.set('X-Cache', 'MISS');
+    out.set('X-Upstream', i === 0 ? 'github' : 'cn-mirror-' + i);
+    if (digest) out.set('X-Content-Sha256', digest);
+
+    // Only a complete 200 GET may be cached; 206 / HEAD / 304 stay no-store.
+    const cacheable = canCache && out.has('content-length');
+    out.set('Cache-Control', cacheable ? EDGE_TTL : 'private, no-store');
+    if (cacheable) out.set('X-Cached-By', 'edge-cdn');
+
+    let body = request.method === 'HEAD' || upstream.status === 304 ? null : upstream.body;
+    if (canCache) {
+      const [toUser, toStore] = body.tee();
+      body = toUser;
+      const [toKv, toEdge] = toStore.tee();
+      const jobs = [cacheUpstreamBody(env, tag, name, toKv, digest, upstreamUrl)
+        .then(m => m ? 'saved' : 'failed')];
+      if (cacheable) {
+        const h = apkHeaders(name, { size: Number(out.get('content-length')), sha256: digest }, null);
+        h.set('Cache-Control', EDGE_TTL);
+        h.set('X-Cached-By', 'edge-cdn');
+        jobs.push(cachePut(cacheUrl, h, toEdge));
+      }
+      const job = Promise.all(jobs);
+      if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(job);
+      else job.catch(() => {});
+    }
+    return new Response(body, { status: upstream.status, headers: out });
   }
-  if (!out.has('content-type')) out.set('Content-Type', 'application/vnd.android.package-archive');
-  if (!out.has('content-disposition')) out.set('Content-Disposition', `attachment; filename="${name}"`);
-  out.set('Cache-Control', 'private, no-store');
-  out.set('X-Served-By', 'cloudflare-d1-stream');
-  if (asset.sha256) out.set('X-Content-Sha256', asset.sha256);
-  return new Response(request.method === 'HEAD' || upstream.status === 304 ? null : upstream.body,
-    { status: upstream.status, headers: out });
+  return errorText('安装包源暂不可用，请稍后重试（本站不会跳转到外部地址）。', 502);
 }
 
 /* ---------------- /api/probe : test every source ---------------- */
@@ -477,11 +790,18 @@ export async function onRequest(ctx) {
     // Sync: verify only when a key is configured, so Cron Worker / CI still work.
     if (p === '/api/sync' && env.CONSOLE_KEY && !consoleAllowed(request, env)) return notFound();
 
-    if (p === '/update.json') return await manifestResponse(request, env, origin);
+    if (p === '/update.json') {
+      const res = await manifestResponse(request, env, origin);
+      // Query-triggered auto check: poll GitHub, record the upstream link, and
+      // pre-cache the APK so later users are served from this site.
+      if (typeof ctx.waitUntil === 'function') ctx.waitUntil(autoCheckOnQuery(env, origin));
+      else autoCheckOnQuery(env, origin).catch(() => {});
+      return res;
+    }
     if (p === '/api/status') return json(await status(env, origin), { 'Cache-Control': 'no-store' });
     if (p === '/api/sync') return json(await sync(env, origin), { 'Cache-Control': 'no-store' });
     if (p === '/api/probe') return json(await probe(origin), { 'Cache-Control': 'no-store' });
-    if (p.startsWith('/download/')) return await download(request, p, env);
+    if (p === '/download' || p.startsWith('/download/')) return await download(request, p, env, ctx);
     return ctx.next();   // everything else is a Pages static asset
   } catch (e) {
     return json({ ok: false, error: String(e && e.message || e), path: p }, { 'Cache-Control': 'no-store' }, 500);

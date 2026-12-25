@@ -317,7 +317,9 @@ td{padding:6px 4px;border-bottom:1px dashed var(--line);vertical-align:top}td:fi
     refresh: refresh, sync: doSync, probe: doProbe, render: render,
     state: S, cfg: { owner: OWNER, repo: REPO, branch: BRANCH, raw: RAW, api: GH_API, releases: GH_REL, mirrors: MIRRORS }
   };
-  if (typeof setInterval === 'function') setInterval(function () { if (S.auto) refresh(true); }, 60000);
+  if (typeof setInterval === 'function') setInterval(function () {
+  if (S.auto && (typeof document === 'undefined' || document.visibilityState !== 'hidden')) refresh(true);
+}, 300000);
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', function () { window.YS.boot(); });
   else window.YS.boot();
 })();
